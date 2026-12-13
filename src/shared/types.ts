@@ -180,12 +180,21 @@ export interface SessionSnapshot {
   accusationResult?: AccusationResult;
 }
 
+export interface SerializedSessionState {
+  sessionId: string;
+  suspectStates: Record<string, SuspectDynamicState>;
+  discoveredEvidenceIds: string[];
+  messagesBySuspect: Record<string, ChatMessage[]>;
+  accusationResult?: AccusationResult;
+}
+
 export interface InterrogateRequest {
   sessionId: string;
   suspectId: string;
   message: string;
   evidenceId?: string;
   reopenApproach?: 'calm' | 'confront';
+  savedState?: SerializedSessionState;
 }
 
 export interface InterrogateResponse {

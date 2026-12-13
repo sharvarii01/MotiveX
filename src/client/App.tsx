@@ -22,7 +22,9 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import type {
+  AccusationResult,
   InterrogateResponse,
+  SerializedSessionState,
   SessionSnapshot,
 } from '../shared/types.js';
 import { DossierPanel } from './components/DossierPanel.js';
@@ -49,14 +51,48 @@ export default function App() {
     prompt: string;
   } | null>(null);
 
+  const toSavedState = (snap: SessionSnapshot): SerializedSessionState => {
+    const suspectStates: SerializedSessionState['suspectStates'] = {};
+    for (const s of snap.suspects) {
+      suspectStates[s.id] = s.state;
+    }
+    return {
+      sessionId: snap.sessionId,
+      suspectStates,
+      discoveredEvidenceIds: snap.discoveredEvidence.map((e) => e.id),
+      messagesBySuspect: snap.messagesBySuspect,
+      accusationResult: snap.accusationResult,
+    };
+  };
+
+  const persistSnapshot = (snap: SessionSnapshot) => {
+    localStorage.setItem('motivex_session_id', snap.sessionId);
+    localStorage.setItem(
+      'motivex_saved_state',
+      JSON.stringify(toSavedState(snap))
+    );
+  };
+
+  const loadSavedState = (): SerializedSessionState | undefined => {
+    try {
+      const raw = localStorage.getItem('motivex_saved_state');
+      if (!raw) return undefined;
+      return JSON.parse(raw) as SerializedSessionState;
+    } catch {
+      return undefined;
+    }
+  };
+
   const initSession = async (forceNew = false) => {
     setError(null);
     const savedId = forceNew ? null : localStorage.getItem('motivex_session_id');
+    const savedState = forceNew ? undefined : loadSavedState();
     const res = await fetch('/api/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sessionId: savedId ?? undefined,
+        savedState,
         forceNew,
       }),
     });
@@ -64,7 +100,7 @@ export default function App() {
       throw new Error('Failed to initialize MotiveX investigation session.');
     }
     const data = (await res.json()) as SessionSnapshot;
-    localStorage.setItem('motivex_session_id', data.sessionId);
+    persistSnapshot(data);
     setSession(data);
     if (!data.suspects.some((s) => s.id === selectedSuspectId)) {
       setSelectedSuspectId(data.suspects[0]?.id ?? 'toby');
@@ -91,6 +127,7 @@ export default function App() {
     setError(null);
 
     const activeSuspectId = selectedSuspectId;
+    const savedState = toSavedState(session);
     const optimisticDetectiveMsg = {
       id: `opt_${Date.now()}`,
       suspectId: activeSuspectId,
@@ -125,6 +162,7 @@ export default function App() {
           message,
           evidenceId,
           reopenApproach,
+          savedState,
         }),
       });
 
@@ -147,14 +185,49 @@ export default function App() {
         );
       }
 
-      const snapRes = await fetch(`/api/session/${session.sessionId}`);
-      if (snapRes.ok) {
-        const updatedSnapshot = (await snapRes.json()) as SessionSnapshot;
-        setSession({
-          ...updatedSnapshot,
+      setSession((prev) => {
+        if (!prev) return prev;
+        const existingEvidenceIds = new Set(
+          prev.discoveredEvidence.map((e) => e.id)
+        );
+        const mergedEvidence = [...prev.discoveredEvidence];
+        for (const ev of data.unlockedEvidence) {
+          if (!existingEvidenceIds.has(ev.id)) {
+            mergedEvidence.push(ev);
+          }
+        }
+
+        const updated: SessionSnapshot = {
+          ...prev,
           engineMode: data.engineUsed,
-        });
-      }
+          progress: data.progress,
+          discoveredEvidence: mergedEvidence,
+          suspects: prev.suspects.map((s) => {
+            if (s.id !== activeSuspectId) return s;
+            const existingSecIds = new Set(s.revealedSecrets.map((r) => r.id));
+            const mergedSecrets = [...s.revealedSecrets];
+            for (const sec of data.revealedSecrets) {
+              if (!existingSecIds.has(sec.id)) {
+                mergedSecrets.push(sec);
+              }
+            }
+            return {
+              ...s,
+              state: data.suspectState,
+              revealedSecrets: mergedSecrets,
+            };
+          }),
+          messagesBySuspect: {
+            ...prev.messagesBySuspect,
+            [activeSuspectId]: [
+              ...(prev.messagesBySuspect[activeSuspectId] ?? []),
+              data.reply,
+            ],
+          },
+        };
+        persistSnapshot(updated);
+        return updated;
+      });
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Interrogation failed.';
       setError(msg);
@@ -170,7 +243,12 @@ export default function App() {
     if (!suspect) return;
 
     const res = await fetch(
-      `/api/session/${session.sessionId}/prompt/${suspect.id}`
+      `/api/session/${session.sessionId}/prompt/${suspect.id}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ savedState: toSavedState(session) }),
+      }
     );
     if (!res.ok) return;
     const data = (await res.json()) as { systemPrompt: string };
@@ -186,20 +264,24 @@ export default function App() {
         sessionId: session.sessionId,
         suspectId,
         reasoning,
+        savedState: toSavedState(session),
       }),
     });
     if (!res.ok) return;
-    const snapRes = await fetch(`/api/session/${session.sessionId}`);
-    if (snapRes.ok) {
-      const updated = (await snapRes.json()) as SessionSnapshot;
-      setSession(updated);
-      if (updated.accusationResult) {
-        if (updated.accusationResult.correct) {
-          toast.success(updated.accusationResult.verdictTitle);
-        } else {
-          toast.error(updated.accusationResult.verdictTitle);
-        }
-      }
+    const result = (await res.json()) as AccusationResult;
+    setSession((prev) => {
+      if (!prev) return prev;
+      const updated: SessionSnapshot = {
+        ...prev,
+        accusationResult: result,
+      };
+      persistSnapshot(updated);
+      return updated;
+    });
+    if (result.correct) {
+      toast.success(result.verdictTitle);
+    } else {
+      toast.error(result.verdictTitle);
     }
   };
 

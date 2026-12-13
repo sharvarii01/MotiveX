@@ -4,3 +4,4 @@ dist/
 *.log
 .demo-tmp/
 .audio-tmp/
+.vercel/

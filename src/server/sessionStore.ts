@@ -6,6 +6,7 @@ import type {
   InterrogateRequest,
   InterrogateResponse,
   InvestigationProgress,
+  SerializedSessionState,
   SessionSnapshot,
   SuspectDynamicState,
   SuspectProfile,
@@ -117,11 +118,74 @@ export function createSession(): GameSession {
   return session;
 }
 
-export function getOrCreateSession(sessionId?: string): GameSession {
+export function getOrCreateSession(
+  sessionId?: string,
+  savedState?: SerializedSessionState
+): GameSession {
   if (sessionId && sessions.has(sessionId)) {
     return sessions.get(sessionId)!;
   }
+  if (savedState && savedState.sessionId) {
+    return rehydrateSession(savedState);
+  }
   return createSession();
+}
+
+export function rehydrateSession(saved: SerializedSessionState): GameSession {
+  if (sessions.has(saved.sessionId)) {
+    return sessions.get(saved.sessionId)!;
+  }
+
+  const suspectStates: Record<string, SuspectDynamicState> = {};
+  const messagesBySuspect: Record<string, ChatMessage[]> = {};
+
+  for (const profile of SUSPECT_PROFILES) {
+    const incomingState = saved.suspectStates?.[profile.id];
+    suspectStates[profile.id] = incomingState
+      ? {
+          ...createInitialState(profile),
+          ...incomingState,
+          suspectId: profile.id,
+        }
+      : createInitialState(profile);
+
+    const incomingMessages = saved.messagesBySuspect?.[profile.id];
+    messagesBySuspect[profile.id] =
+      Array.isArray(incomingMessages) && incomingMessages.length > 0
+        ? incomingMessages
+        : [
+            {
+              id: `intro_${profile.id}`,
+              suspectId: profile.id,
+              sender: 'system',
+              text: `${profile.name} (${profile.role}) is seated in the Ravenswood parlor. Public alibi: ${profile.publicAlibi}`,
+              timestamp: new Date().toISOString(),
+            },
+          ];
+  }
+
+  const discoveredEvidenceIds = Array.isArray(saved.discoveredEvidenceIds)
+    ? saved.discoveredEvidenceIds.filter((id) => evidenceMap.has(id))
+    : EVIDENCE_ITEMS.filter((e) => e.initiallyDiscovered).map((e) => e.id);
+
+  // Ensure initial evidence is always present
+  for (const item of EVIDENCE_ITEMS) {
+    if (item.initiallyDiscovered && !discoveredEvidenceIds.includes(item.id)) {
+      discoveredEvidenceIds.push(item.id);
+    }
+  }
+
+  const session: GameSession = {
+    sessionId: saved.sessionId,
+    suspectStates,
+    discoveredEvidenceIds,
+    messagesBySuspect,
+    accusationResult: saved.accusationResult,
+    lastEngineUsed: getEngineMode(),
+  };
+
+  sessions.set(saved.sessionId, session);
+  return session;
 }
 
 export function getSessionSnapshot(session: GameSession): SessionSnapshot {
@@ -166,6 +230,9 @@ export function getSessionSnapshot(session: GameSession): SessionSnapshot {
 export async function processInterrogation(
   req: InterrogateRequest
 ): Promise<InterrogateResponse> {
+  if (!sessions.has(req.sessionId) && req.savedState) {
+    rehydrateSession(req.savedState);
+  }
   const session = sessions.get(req.sessionId);
   if (!session) {
     throw new Error('Session not found.');
@@ -231,8 +298,12 @@ export async function processInterrogation(
 export function processAccusation(
   sessionId: string,
   accusedSuspectId: string,
-  reasoning: string
+  reasoning: string,
+  savedState?: SerializedSessionState
 ): AccusationResult {
+  if (!sessions.has(sessionId) && savedState) {
+    rehydrateSession(savedState);
+  }
   const session = sessions.get(sessionId);
   if (!session) {
     throw new Error('Session not found.');
@@ -304,8 +375,12 @@ export function processAccusation(
 
 export function inspectSuspectPrompt(
   sessionId: string,
-  suspectId: string
+  suspectId: string,
+  savedState?: SerializedSessionState
 ): { systemPrompt: string; state: SuspectDynamicState } {
+  if (!sessions.has(sessionId) && savedState) {
+    rehydrateSession(savedState);
+  }
   const session = sessions.get(sessionId);
   if (!session) throw new Error('Session not found.');
   const profile = suspectMap.get(suspectId);

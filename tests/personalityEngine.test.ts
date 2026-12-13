@@ -7,6 +7,7 @@ import {
 } from '../src/server/mystery/caseData.js';
 import {
   createSession,
+  getSessionSnapshot,
   inspectSuspectPrompt,
   processAccusation,
   processInterrogation,
@@ -256,4 +257,33 @@ test('wrongful accusation flags innocent suspect', () => {
   assert.equal(verdict.correct, false);
   assert.equal(verdict.trueCulpritId, 'clara');
   assert.equal(EVIDENCE_ITEMS.length, 10);
+});
+
+test('stateless rehydration restores session across cold serverless instances', async () => {
+  const session = createSession();
+  await processInterrogation({
+    sessionId: session.sessionId,
+    suspectId: 'toby',
+    message: 'Why were you near the east wing and conservatory around 10:25 PM?',
+  });
+  const snap = getSessionSnapshot(session);
+  const suspectStates: Record<string, typeof snap.suspects[number]['state']> = {};
+  for (const s of snap.suspects) {
+    suspectStates[s.id] = s.state;
+  }
+
+  // Simulate cold instance where sessionId is only known via savedState
+  const coldId = 'cold-instance-' + Date.now();
+  const coldTurn = await processInterrogation({
+    sessionId: coldId,
+    suspectId: 'toby',
+    message: 'Your story sounds suspicious. Who else did you see in the conservatory corridor?',
+    savedState: {
+      sessionId: coldId,
+      suspectStates,
+      discoveredEvidenceIds: snap.discoveredEvidence.map((e) => e.id),
+      messagesBySuspect: snap.messagesBySuspect,
+    },
+  });
+  assert.equal(coldTurn.suspectState.questionCount, 2);
 });
